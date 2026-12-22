@@ -162,6 +162,12 @@ function initTimeChart() {
       const flag = (key, label, cls) => row => row[key] === '1' ? el('span', { className: 'badge ' + cls, text: label }) : '';
       show($('#tc-lot'), lots, [{ key: 'sbId', label: 'SB ID' }, { key: 'lotId', label: 'ロット ID' }, { key: 'opId', label: 'OP ID' }, { key: 'stepId', label: 'ステップ' }, { key: 'wfQuantity', label: 'WF 数量', numeric: true }, { key: 'lotStopFlag', label: 'Stop', render: flag('lotStopFlag', 'Stop', 'stop') }, { key: 'lotHoldFlag', label: 'Hold', render: flag('lotHoldFlag', 'Hold', 'hold') }, { key: 'lotPriority', label: '優先度', numeric: true }, { key: 'grbClass', label: 'GRB 区分' }], { emptyText: 'ロットステータスデータがありません。' });
       show($('#tc-workend'), workEnd, [{ key: 'lotId', label: 'ロット ID' }, { key: 'opId', label: 'OP ID' }, { key: 'workEndTime', label: '作業終了時刻' }], { emptyText: '作業終了履歴がありません。' });
+      if ([pd, lots, workEnd].every(r => r.status === 'fulfilled')) {
+        const endTimes = new Map(workEnd.value.map(r => [r.lotId + '\u0000' + r.opId, r.workEndTime]));
+        const columns = [{key:'pdId',label:'機種'}, {key:'opId',label:'大工程'}, {key:'opRpt',label:'実加工時間',numeric:true}, {key:'xFactor',label:'X-Factor',numeric:true}, {key:'productLastDay',label:'LeadTime',numeric:true}, ...lots.value.map((r,i) => ({key:'lot'+i,label:r.lotId}))];
+        const rows = pd.value.map(r => Object.assign({}, r, Object.fromEntries(lots.value.map((l,i) => ['lot'+i, endTimes.get(l.lotId + '\u0000' + r.opId) || '']))));
+        renderTable($('#tc-matrix'), columns, rows, {pageSize:100});
+      } else $('#tc-matrix').replaceChildren(el('p', {className:'status-text error', text:'ロット進捗の作成に必要なデータを取得できませんでした。'}));
       tabs.hidden = false;
       const failed = [pd, lots, workEnd].filter(r => r.status === 'rejected').length;
       if (failed) throw new Error(`${failed} 件の取得に失敗しました。各タブのメッセージを確認してください。`);
@@ -184,6 +190,23 @@ function chipSummary(chips) {
     .map(([label, status, color]) => el('span', {}, `${label}: `, el('b', { style: `color:${color}`, text: String(count(status)) }))));
 }
 
+// レイアウトの各行を使い、チップ ID を移行元と同じ連番で対応付ける。
+function chipLayout(chips, layout) {
+  const byId = new Map(chips.map(c => [String(c.chipId).slice(-3), c]));
+  let serial = 0;
+  const rows = layout.map(row => {
+    const pads = Array.from({ length: Math.max(0, row.startColumn - 1) }, () => el('div', { className: 'chip-pad' }));
+    const cells = Array.from({ length: Math.max(0, row.chipCount) }, () => {
+      const id = String(++serial).padStart(3, '0');
+      const chip = byId.get(id); byId.delete(id);
+      return chipCell(id, chip);
+    });
+    return el('div', { className: 'chip-row' }, ...pads, ...cells);
+  });
+  if (byId.size) throw new Error(`レイアウトに対応しないチップ ID が ${byId.size} 件あります。スクリーンサイズを確認してください。`);
+  return el('div', {}, ...rows);
+}
+
 // ------------------------------------------------------------ ウェーハマップ
 function initMap() {
   const form = $('#map-form'), status = $('#map-status'), output = $('#map-result');
@@ -193,10 +216,11 @@ function initMap() {
     output.replaceChildren();
     runWithStatus(form, status, async () => {
       const chips = await api('/api/map/chip?' + query(values));
-      if (!chips.length) { output.append(el('p', { className: 'empty', text: 'チップデータがありません。' })); return 'チップデータがありません。'; }
-      const sorted = [...chips].sort((a, b) => a.chipId.localeCompare(b.chipId, 'ja', { numeric: true }));
+      const { screenSizeId } = await api('/api/map/screen-size?' + query({pdId: values.pdId}));
+      const layout = await api('/api/map/layout?' + query({ screenSizeId, target: values.target }));
+      if (!layout.length) throw new Error('指定されたスクリーンサイズのマップレイアウトがありません。');
       output.append(el('p', { className: 'status-text', text: `ロット: ${values.lotId} / WF: ${values.wfId} / 全 ${chips.length} チップ` }),
-        el('div', { className: 'chip-grid' }, ...sorted.map(c => chipCell(c.chipId, c))), chipSummary(chips));
+        chipLayout(chips, layout), chipSummary(chips));
       return `全 ${chips.length} チップ`;
     });
   });
@@ -243,8 +267,6 @@ function initWfMap() {
 
 // ------------------------------------------------------------ ILM マップ
 const EQ_TYPE_NAMES = { 6: '電極機', 19: '射方蒸着', 20: '表面処理', 27: 'ILM 装置' };
-/** 移行元と同じく、スクリーンサイズ ID が未指定の場合はチップ数から推定する。 */
-function estimateScreenSize(count) { return count <= 100 ? 'SMALL' : count <= 500 ? 'MEDIUM' : 'LARGE'; }
 function formatIsoTime(value) { return value ? value.replace('T', ' ').replace(/-/g, '/') : '-'; }
 
 function initIlmMap() {
@@ -264,18 +286,12 @@ function initIlmMap() {
       if (chipsResult.status === 'rejected') chipBox.append(errorText(chipsResult));
       else {
         const chips = chipsResult.value;
-        const screen = values.screenSizeId.trim() || (chips.length ? estimateScreenSize(chips.length) : '');
+        const screen = values.screenSizeId.trim();
         const layout = screen ? await api('/api/map/layout?' + query({ screenSizeId: screen, target: values.target })).catch(e => { chipBox.append(el('p', { className: 'status-text error', text: e.message })); return []; }) : [];
-        if (!chips.length || !layout.length) chipBox.append(el('p', { className: 'empty', text: 'チップデータまたはマップレイアウトがありません。' + (values.lotId.trim() ? '' : '（チップマップにはロット ID が必要です）') }));
+        if (!chips.length || !layout.length) chipBox.append(el('p', { className: 'empty', text: 'チップデータまたはマップレイアウトがありません。チップマップにはロット ID とスクリーンサイズ ID が必要です。' }));
         else {
-          const byId = new Map(chips.map(c => [c.chipId, c]));
-          let serial = 0;
-          const rows = layout.map(row => {
-            const pads = Array.from({ length: Math.max(0, row.startColumn - 1) }, () => el('div', { className: 'chip-pad' }));
-            const cells = Array.from({ length: Math.max(0, row.chipCount) }, () => { serial++; const id = String(serial).padStart(3, '0'); return chipCell(id, byId.get(id)); });
-            return el('div', { className: 'chip-row' }, ...pads, ...cells, ...pads.map(p => p.cloneNode()));
-          });
-          chipBox.append(el('p', { className: 'status-text', text: `WF: ${values.wfId} / 全 ${chips.length} チップ / スクリーンサイズ: ${screen}` }), el('div', {}, ...rows), chipSummary(chips));
+          try { chipBox.append(el('p', { className: 'status-text', text: `WF: ${values.wfId} / 全 ${chips.length} チップ / スクリーンサイズ: ${screen}` }), chipLayout(chips, layout), chipSummary(chips)); }
+          catch (error) { chipBox.append(el('p', { className: 'status-text error', text: error.message })); }
         }
       }
       const toRows = (settled, keyName) => Object.entries(settled.value).map(([key, value]) => ({ [keyName]: key, time: formatIsoTime(value) }));

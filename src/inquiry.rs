@@ -1,7 +1,7 @@
 //! 不良品照会（Pken）、スクラップ照会、タイムチャート。
 //! 移行元 PkenService / ScrapService / LotTimeChartService の SQL を、入力値のバインドに置き換えて移植した。
 
-use crate::{db::{DbTarget, QueryResult}, web::{optional_datetime, oracle_target, present, required_datetime, ApiError, ApiResult, Sql}, AppState};
+use crate::{db::{DbTarget, QueryResult}, web::{optional_datetime, optional_end_exclusive, oracle_target, present, required_datetime, ApiError, ApiResult, Sql}, AppState};
 use axum::{extract::{Query, State}, Json};
 use serde::{Deserialize, Serialize};
 
@@ -33,10 +33,10 @@ fn pken_rows(result: &QueryResult) -> Vec<PkenDto> {
     result.rows.iter().map(|r| PkenDto { lot_id: t(r, 0), wf_id: t(r, 1), odf_wf_id: t(r, 2), entry_time: t(r, 3), chip_qty: t(r, 4), chip_out_qty: t(r, 5), chip_forward_qty: t(r, 6), item_0te1: t(r, 7), item_0te2: t(r, 8), pd_id: t(r, 9), screen_size_id: t(r, 10) }).collect()
 }
 
-/// 期間条件。終了日は移行元と同じく指定日時の 1 日後まで含む。
+/// 期間条件。終了は排他的な上限。
 fn push_period(sql: &mut Sql, column: &str, s_date: &Option<String>, e_date: &Option<String>) {
     if let Some(s) = s_date { sql.push(&format!(" AND {column} >= TO_DATE(")).bind(s.clone()).push(DATE_FORMAT); }
-    if let Some(e) = e_date { sql.push(&format!(" AND {column} <= TO_DATE(")).bind(e.clone()).push(DATE_FORMAT).push(" + 1"); }
+    if let Some(e) = e_date { sql.push(&format!(" AND {column} < TO_DATE(")).bind(e.clone()).push(DATE_FORMAT); }
 }
 
 /// PkenDao.selectPkenWorkEndLotMap 相当。WF ID を指定した場合はその WF に絞り込む。
@@ -79,7 +79,10 @@ JOIN spirytus.lot dd ON dd.sb_id = aa.sb_id AND dd.lot_id = aa.lot_id ORDER BY a
 
 fn pken_inputs(p: &PkenParams) -> ApiResult<(&str, Option<String>, Option<String>, DbTarget)> {
     let lot_id = present(&p.lot_id).ok_or_else(|| ApiError::bad_request("lotId は必須です。"))?;
-    Ok((lot_id, optional_datetime(&p.s_date, "sDate")?, optional_datetime(&p.e_date, "eDate")?, oracle_target(&p.target)?))
+    let start = optional_datetime(&p.s_date, "sDate")?;
+    let end = optional_end_exclusive(&p.e_date, "eDate")?;
+    if matches!((&start, &end), (Some(s), Some(e)) if s >= e) { return Err(ApiError::bad_request("終了日時は開始日時以降にしてください。")); }
+    Ok((lot_id, start, end, oracle_target(&p.target)?))
 }
 
 /// GET /api/pken — Pken ロット×WF マップ。
@@ -121,7 +124,7 @@ pub fn scrap_list_sql(pd_id: Option<&str>, s_date: &str, e_date: &str, pr_flag: 
 FROM INVENTORY_LOT A JOIN LOT B ON B.SB_ID = A.SB_ID AND B.LOT_ID = A.LOT_ID \
 WHERE A.SB_ID = '3A0' AND A.CURRENT_STATUS = '01' AND A.INVENTORY_CLASS = '09' AND A.PRODUCT_TYPE = '01'");
     sql.push(" AND A.CREATE_TIME >= TO_DATE(").bind(s_date).push(DATE_FORMAT);
-    sql.push(" AND A.CREATE_TIME <= TO_DATE(").bind(e_date).push(DATE_FORMAT).push(" + 1");
+    sql.push(" AND A.CREATE_TIME < TO_DATE(").bind(e_date).push(DATE_FORMAT);
     push_flow_class(&mut sql, pr_flag);
     if let Some(pd) = pd_id { sql.push(" AND B.PD_ID LIKE ").bind(pd).push(" || '%'"); }
     sql.push(" ORDER BY A.CREATE_TIME, A.LOT_ID");
@@ -136,7 +139,7 @@ FROM INVENTORY_LOT A JOIN LOT B ON B.SB_ID = A.SB_ID AND B.LOT_ID = A.LOT_ID \
 JOIN CHIP_HISTORY C ON C.SB_ID = A.SB_ID AND C.LOT_ID = A.LOT_ID WHERE A.SB_ID = ");
     sql.bind(sb_id).push(" AND A.CURRENT_STATUS = '01' AND A.INVENTORY_CLASS = '09' AND A.PRODUCT_TYPE = '01'");
     sql.push(" AND A.CREATE_TIME >= TO_DATE(").bind(s_date).push(DATE_FORMAT);
-    sql.push(" AND A.CREATE_TIME <= TO_DATE(").bind(e_date).push(DATE_FORMAT).push(" + 1");
+    sql.push(" AND A.CREATE_TIME < TO_DATE(").bind(e_date).push(DATE_FORMAT);
     push_flow_class(&mut sql, pr_flag);
     if let Some(pd) = pd_id { sql.push(" AND B.PD_ID LIKE ").bind(pd).push(" || '%'"); }
     sql.push(" GROUP BY B.SB_ID, B.LOT_ID, B.PD_ID, A.CREATE_TIME, C.CHIP_ID, C.LOT_EVENT_ID) AA \
@@ -164,7 +167,10 @@ pub async fn scrap_chip(State(state): State<AppState>, Query(p): Query<ScrapPara
 
 fn scrap_period(p: &ScrapParams) -> ApiResult<(String, String)> {
     if present(&p.s_date).is_none() || present(&p.e_date).is_none() { return Err(ApiError::bad_request("sDate と eDate は必須です。(例: 2025/01/01 00:00:00)")); }
-    Ok((required_datetime(&p.s_date, "sDate")?, required_datetime(&p.e_date, "eDate")?))
+    let start = required_datetime(&p.s_date, "sDate")?;
+    let end = optional_end_exclusive(&p.e_date, "eDate")?.expect("終了日は検証済み");
+    if start >= end { return Err(ApiError::bad_request("終了日時は開始日時以降にしてください。")); }
+    Ok((start, end))
 }
 
 // ------------------------------------------------------------ タイムチャート
@@ -197,9 +203,10 @@ fn flow_condition(flow_type: &Option<String>) -> &'static str {
 /// GET /api/timechart — PD タイムチャート（PCDT の MySQL）。
 pub async fn pd_time_chart(State(state): State<AppState>, Query(p): Query<TimeChartParams>) -> ApiResult<Json<Vec<PdTimeChartDto>>> {
     let (sb_id, pd_id) = sb_and_pd(&p)?;
+    let line_id = present(&p.line_id).ok_or_else(|| ApiError::bad_request("lineId は必須です。"))?;
     let mut sql = Sql::mysql("SELECT a.sb_id, a.pd_id, a.op_id, b.op_raw_process_time_hour, b.x_factor, b.product_last_day \
 FROM pd_traveler_plus a LEFT JOIN pd_time_chart b ON b.line_id = a.line_id AND b.sb_id = a.sb_id AND b.pd_id = a.pd_id AND b.op_id = a.op_id WHERE a.line_id = ");
-    sql.bind(p.line_id.clone().unwrap_or_default().trim()).push(" AND a.sb_id = ").bind(sb_id).push(" AND a.pd_id = ").bind(pd_id);
+    sql.bind(line_id).push(" AND a.sb_id = ").bind(sb_id).push(" AND a.pd_id = ").bind(pd_id);
     sql.push(" GROUP BY a.sb_id, a.pd_id, a.op_id, b.op_raw_process_time_hour, b.x_factor, b.product_last_day ORDER BY MIN(a.step_num)");
     let result = state.db.query(DbTarget::Pcdt, &sql.text, &sql.params, None).await?;
     Ok(Json(result.rows.iter().map(|r| PdTimeChartDto { sb_id: t(r, 0), pd_id: t(r, 1), op_id: t(r, 2), op_rpt: t(r, 3), x_factor: t(r, 4), product_last_day: t(r, 5) }).collect()))
@@ -240,7 +247,7 @@ mod tests {
         // 期間は外側と chip_history の両方に入る。
         assert_eq!(sql.params, vec!["2025/01/01 00:00:00", "2025/01/31 00:00:00", "AB'C", "01", "2025/01/01 00:00:00", "2025/01/31 00:00:00"]);
         assert!(sql.text.contains("a.entry_time >= TO_DATE(:p1, 'YYYY/MM/DD HH24:MI:SS')"));
-        assert!(sql.text.contains("a.entry_time <= TO_DATE(:p2, 'YYYY/MM/DD HH24:MI:SS') + 1"));
+        assert!(sql.text.contains("a.entry_time < TO_DATE(:p2, 'YYYY/MM/DD HH24:MI:SS')"));
         assert!(sql.text.contains("b.wf_id = :p4"));
         assert!(!sql.text.contains("AB'C"));
         let sql = pken_wf_list_sql("L", &None, &None);

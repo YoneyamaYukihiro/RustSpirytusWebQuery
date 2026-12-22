@@ -1,6 +1,6 @@
 # Rust SpirytusWebQuery
 
-既存の SpirytusWebQuery（ASP.NET Core Blazor / MudBlazor、Dapper）を Rust に移行した実装です。Axum / Tokio を使い、Spirytus（Oracle）は `oracle` クレート、General・PCDT（MySQL）は SQLx で接続します。構成や API、移行元との差異の詳細は [技術仕様書](docs/技術仕様書.md) を参照してください。
+Java 版 SpirytusWebQuery を参照して移行中の Rust 実装です。Axum / Tokio を使い、Spirytus（Oracle）は `oracle` クレート、SWQ・General・PCDT（MySQL）は SQLx で接続します。Java 版の一部機能は未移植です。構成や API の詳細は [技術仕様書](docs/技術仕様書.md) を参照してください。
 
 ## 起動
 
@@ -33,17 +33,19 @@ DB ユーザーには**参照（SELECT）権限だけを持つユーザー**を�
 
 ## Excel WebQuery からの利用
 
-移行元と同じ API で使えます。Excel の「データ → Web から」や既存のマクロ（`SWQ_ExcelWebQuery.xlsm`）の URL のホストとポートを、このサーバーに合わせて変更してください。
+Excel の「データ → Web から」や既存のマクロ（`SWQ_ExcelWebQuery.xlsm`）では URL のホストとポートを、このサーバーに合わせて変更してください。SQL の制限など移行元との差異があるため、既存マクロでの動作確認が必要です。
 
 ```
 http://<サーバー>:5100/api/general/table?schema=spirytus&sql=SELECT%20*%20FROM%20spirytus.m_wp
 ```
 
-`/api/general/table` は `id="swqTable"` の HTML 表を返し、エラー時も HTML（`ERROR: ...`）で返します。`schema` は `spirytus`（既定）、`spirytus_deve`、`spirytus_pat`、`general`、`pcdt` です。SQL は URL エンコードしてください。長い SQL は `POST /api/general`（JSON）を使えます。
+`/api/general/table` は `id="swqTable"` の HTML 表を返し、エラー時も HTML（`ERROR: ...`）で返します。件数が上限を超えた場合は途中結果を返さず、表内にエラーを返します。`schema` は `spirytus`（既定）、`spirytus_deve`、`spirytus_pat`、`swq`、`general`、`pcdt` です。SQL は URL エンコードしてください。長い SQL は `POST /api/general`（JSON）を使えます。
+
+Java 版の `/SWQ` も GET とフォーム POST に対応します。`schema` は `swq` / `trn01` / `trn01d` / `trn01t` です。現在利用できる `procedure` は `MapInfo`（`size`, `reverse`）、`WfMap` / `WfMapSimple`（`sbid`, `pdid`, `wfid`, `disp`）、`ChipSummary` / `ChipSummarySimple`、`LotTimeChart` / `LotStatus`（`sbid`, `pdid`, `flowtype`）、`MasterWpList`、`AppUse`、`MasterRecipeList`、`ProductLotList`、`PdTraveler`、`WpEventHistory`、`ObanHistory`、`GaikanInspection` です。旧形式の `sql` による SELECT も利用できます。未移植の `procedure` はエラーを返します。Java 版と完全互換ではなく、実 DB や既存 Excel との照合が必要です。
 
 ## API
 
-全ての API は JSON を返します（`/api/general/table` を除く）。エラーは `{"error": "..."}` とステータス（入力誤り 400、該当なし 404、DB 未設定 503、タイムアウト 504、DB エラー 500）です。照会 API はクエリパラメーター `target`（`spirytus` / `spirytus_deve` / `spirytus_pat`、既定 `spirytus`）で DB を切り替えられます。日時は `YYYY/MM/DD HH:MM:SS` または `YYYY-MM-DD HH:MM:SS`（時刻省略可）で指定します。
+全ての API は JSON を返します（`/api/general/table` を除く）。エラーは `{"error": "..."}` とステータス（入力誤り 400、該当なし 404、照会件数超過 422、DB 未設定 503、タイムアウト 504、DB エラー 500）です。照会 API はクエリパラメーター `target`（`spirytus` / `spirytus_deve` / `spirytus_pat`、既定 `spirytus`）で DB を切り替えられます。日時は `YYYY/MM/DD HH:MM:SS` または `YYYY-MM-DD HH:MM:SS`（時刻省略可）で指定します。不良品・スクラップ照会の終了日は日付のみならその日全体、日時指定なら指定秒まで含みます。
 
 | メソッド・パス | 必須パラメーター | 内容 |
 |---|---|---|
@@ -59,11 +61,12 @@ http://<サーバー>:5100/api/general/table?schema=spirytus&sql=SELECT%20*%20FR
 | `GET /api/pken/wflist` | `lotId` | P 検 WF 一覧 |
 | `GET /api/scrap` | `sDate`, `eDate` | スクラップ一覧（`pdId`, `prFlag`） |
 | `GET /api/scrap/chip` | `sbId`, `sDate`, `eDate` | チップスクラップ一覧（`pdId`, `prFlag`） |
-| `GET /api/timechart` | `sbId`, `pdId` | 標準タイムチャート（PCDT） |
+| `GET /api/timechart` | `lineId`, `sbId`, `pdId` | 標準タイムチャート（PCDT） |
 | `GET /api/timechart/lotstatus` | `sbId`, `pdId` | ロット状態一覧（`flowType` P / それ以外） |
 | `GET /api/timechart/workend` | `sbId`, `pdId` | 工程別作業終了時刻 |
-| `GET /api/map/chip` | `sbId`, `lotId`, `wfId` | チップ状態 |
+| `GET /api/map/chip` | `sbId`, `wfId` | チップ状態（`lotId` は任意） |
 | `GET /api/map/layout` | `screenSizeId` | マップレイアウト |
+| `GET /api/map/screen-size` | `pdId` | SWQ の機種マスタからスクリーンサイズを取得 |
 | `GET /api/map/gaikan` | — | 外観検査待ち WF 一覧 |
 | `GET /api/map/wp` | — | WP 一覧 |
 | `GET /api/map/wp/event` | `wpId`, `startDate`, `endDate` | WP イベント履歴 |
@@ -92,15 +95,16 @@ RustPCDT と同じ形式で、HTTP リクエストの日時（UTC）・接続元
 |---|---:|---|
 | `DB_TIMEOUT_SECONDS` | `15` | 接続・SQL 実行のタイムアウト（秒） |
 | `GENERAL_QUERY_MAX_ROWS` | `100000` | 汎用クエリの最大行数。超えた分は切り捨て、画面と `truncated` で通知 |
+| `QUERY_MAX_ROWS` | `100000` | その他の照会の最大行数。超過時は途中結果を返さず 422 を返す |
 | `BIND_ADDRESS` | `127.0.0.1:5100` | 待受アドレス |
 | `ALLOW_INSECURE_LAN` | `0` | `1` でループバック以外の待受を許可 |
 
 ## 移行状況
 
-移行元の全画面（General、ロット照会、不良品照会、スクラップ照会、タイムチャート、ウェーハマップ、WF マップ、ILM マップ、DB 接続確認、アクション履歴）と全 API を移植しました。**Oracle を使う機能は実 DB での動作確認が未実施です**（開発環境に Oracle がないため。MySQL 側はテスト DB で確認済み）。主な差異は次のとおりです。詳細は技術仕様書を参照してください。
+Java 版の一部を移植しています。**今回追加した Java 互換機能は Oracle・SWQ の実 DB と既存 Excel で未検証です。** 主な差異は次のとおりです。
 
 - 入力値は全て SQL のバインド変数で渡します（移行元は多くの照会で文字列連結）。
 - ロット照会は `pdId`（前方一致）と `lotId`（部分一致）のいずれかを必須にしました。ロット状態の列名を他の SQL で使われている列名に合わせて修正しました（実 DB では未確認）。
 - 不良品照会の `wfId` 絞り込みを適用しました（移行元は受け取るだけで未使用）。
-- ウェーハマップはサンプルデータではなく `/api/map/chip` の実データを表示します。ILM マップではスクリーンサイズ ID を任意で指定できます。
-- 未移植: Swagger、FTP ファイル取得（移行元で未使用）、画面から使われていない MapService のメソッド、アクション履歴の登録（移行元で未使用）。
+- ウェーハマップは SWQ の機種マスタからスクリーンサイズを取得します。ILM チップマップはスクリーンサイズ ID を指定します。
+- Java 版の ILM サマリー・異物マップ・重ね合わせ、機種別スクラップ・P 検集計、在庫・出荷戻し、ILM ファイル取込、バッチ処理、アクション履歴登録は未移植です。

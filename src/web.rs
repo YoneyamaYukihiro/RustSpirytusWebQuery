@@ -22,6 +22,7 @@ impl From<DbError> for ApiError {
         let status = match error {
             DbError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
             DbError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            DbError::Limit(_) => StatusCode::UNPROCESSABLE_ENTITY,
             DbError::Driver(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, error.to_string())
@@ -89,6 +90,18 @@ pub fn optional_datetime(value: &Option<String>, name: &str) -> ApiResult<Option
     }
 }
 
+/// 終了日を排他的な上限にする。日付のみは翌日 0 時、日時は指定した秒の末尾まで含む。
+pub fn optional_end_exclusive(value: &Option<String>, name: &str) -> ApiResult<Option<String>> {
+    let Some(raw) = present(value) else { return Ok(None); };
+    let normalized = normalize_datetime(raw).ok_or_else(|| ApiError::bad_request(format!("{name} の日時形式が正しくありません。")))?;
+    let parts: Vec<u32> = normalized.split(['/', ' ', ':']).map(|s| s.parse::<u32>().unwrap()).collect();
+    let date = time::Date::from_calendar_date(parts[0] as i32, time::Month::try_from(parts[1] as u8).unwrap(), parts[2] as u8).unwrap();
+    let dt = date.with_hms(parts[3] as u8, parts[4] as u8, parts[5] as u8).unwrap();
+    let interval = if raw.contains(' ') || raw.contains('T') { time::Duration::seconds(1) } else { time::Duration::days(1) };
+    let end = dt.checked_add(interval).ok_or_else(|| ApiError::bad_request(format!("{name} が範囲外です。")))?;
+    Ok(Some(format!("{:04}/{:02}/{:02} {:02}:{:02}:{:02}", end.year(), u8::from(end.month()), end.day(), end.hour(), end.minute(), end.second())))
+}
+
 /// 列名をキーにした行オブジェクトの配列にする。NULL は `null_text` に置き換える。
 pub fn rows_as_objects(result: &QueryResult, null_text: &str) -> Vec<Value> {
     result.rows.iter().map(|row| {
@@ -128,6 +141,14 @@ mod tests {
         for bad in ["", "2025/02/30", "2025/13/01", "25/01/01", "2025/01/01 24:00:00", "2025/01/01' OR '1'='1", "2025/01/01 1:2:3:4"] {
             assert_eq!(normalize_datetime(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn end_dates_are_exclusive_without_extra_day_for_timestamps() {
+        assert_eq!(optional_end_exclusive(&Some("2025/01/31".into()), "eDate").unwrap().as_deref(), Some("2025/02/01 00:00:00"));
+        assert_eq!(optional_end_exclusive(&Some("2025/01/31 23:59:59".into()), "eDate").unwrap().as_deref(), Some("2025/02/01 00:00:00"));
+        assert_eq!(optional_end_exclusive(&Some("2025/01/31 12:30:00".into()), "eDate").unwrap().as_deref(), Some("2025/01/31 12:30:01"));
+        assert!(optional_end_exclusive(&Some("2025/02/30".into()), "eDate").is_err());
     }
 
     #[test]

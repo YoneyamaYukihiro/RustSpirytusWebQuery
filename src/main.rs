@@ -14,6 +14,7 @@ mod db;
 mod general;
 mod inquiry;
 mod lot;
+mod legacy;
 mod map;
 mod web;
 
@@ -62,6 +63,8 @@ fn routes(state: AppState) -> Router {
         .route("/api/timechart/workend", get(inquiry::op_work_end))
         .route("/api/map/chip", get(map::chip))
         .route("/api/map/layout", get(map::layout))
+        .route("/api/map/screen-size", get(map::screen_size))
+        .route("/SWQ", get(legacy::get).post(legacy::post))
         .route("/api/map/gaikan", get(map::gaikan))
         .route("/api/map/wp", get(map::wp_list))
         .route("/api/map/wp/event", get(map::wp_event))
@@ -198,7 +201,9 @@ mod tests {
             ("/api/scrap?sDate=2025/01/01", "sDate と eDate は必須です。"),
             ("/api/scrap/chip?sDate=2025/01/01&eDate=2025/01/31", "sbId / sDate / eDate は必須です。"),
             ("/api/timechart?sbId=2A0", "sbId と pdId は必須です。"),
-            ("/api/map/chip?sbId=2A0&lotId=L", "sbId / lotId / wfId は必須です。"),
+            ("/api/timechart?sbId=2A0&pdId=PD", "lineId は必須です。"),
+            ("/api/scrap?sDate=2025/02/01&eDate=2025/01/31", "終了日時は開始日時以降"),
+            ("/api/map/chip?sbId=2A0&lotId=L", "sbId / wfId は必須です。"),
             ("/api/map/layout", "screenSizeId は必須です。"),
             ("/api/map/wp/event?wpId=W&startDate=2025/01/01", "endDate は必須です。"),
             ("/api/map/ilm/point", "wfId は必須です。"),
@@ -224,6 +229,28 @@ mod tests {
         let (status, body) = call("/api/admin/db/Pcdt/check?timeout=3").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("\"ok\":false"));
+    }
+
+    #[tokio::test]
+    async fn legacy_get_and_post_route_to_the_expected_database() {
+        for (uri, expected) in [
+            ("/SWQ?schema=trn01d&sql=SELECT%201%20FROM%20DUAL", "SpirytusDeve"),
+            ("/SWQ?schema=trn01t&sql=SELECT%201%20FROM%20DUAL", "SpirytusPat"),
+            ("/SWQ?schema=swq&procedure=MapInfo&size=S", "Swq"),
+        ] {
+            let (status, body) = call(uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert!(body.contains(expected), "{uri}: {body}");
+        }
+        let request = Request::builder().method("POST").uri("/SWQ?schema=swq")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("procedure=MapInfo&size=S")).unwrap();
+        let response = routes(test_state()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = call("/SWQ?schema=bad&sql=SELECT%201").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call("/api/general?schema=trn01dx&sql=SELECT%201").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

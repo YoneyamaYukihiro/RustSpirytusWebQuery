@@ -24,7 +24,7 @@ pub fn validate_select(sql: &str) -> Result<String, &'static str> {
 
 async fn run(state: &AppState, schema: &str, sql: &str) -> ApiResult<(DbTarget, QueryResult)> {
     let sql = validate_select(sql).map_err(ApiError::bad_request)?;
-    let target = DbTarget::from_schema(schema);
+    let target = DbTarget::from_schema(schema).ok_or_else(|| ApiError::bad_request("不明な schema です。"))?;
     let result = state.db.query(target, &sql, &[], Some(state.max_rows)).await
         // 移行元と同じく、SQL の誤りは利用者が直せるよう 400 とメッセージで返す。
         .map_err(|e| match e { DbError::Driver(_) => ApiError::bad_request(e.to_string()), other => ApiError::from(other) })?;
@@ -94,6 +94,13 @@ pub fn render_table(result: &QueryResult, fetched_at: &str) -> String {
     html
 }
 
+fn table_response(result: &QueryResult, fetched_at: &str) -> Response {
+    if result.truncated {
+        return html_page("<table id='swqTable'><tbody><tr><td>ERROR: 検索結果が上限を超えました。検索条件を絞ってください。</td></tr></tbody></table>");
+    }
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], render_table(result, fetched_at)).into_response()
+}
+
 /// 日本時間（UTC+09:00）の現在日時。
 pub fn now_jst() -> String {
     let now = time::OffsetDateTime::now_utc().to_offset(time::UtcOffset::from_hms(9, 0, 0).expect("固定の時差"));
@@ -106,7 +113,7 @@ pub async fn query_table(State(state): State<AppState>, Query(params): Query<Gen
     let sql = params.sql.unwrap_or_default();
     if validate_select(&sql).is_err() { return html_page("<p>ERROR: SELECT文を指定してください。</p>"); }
     match run(&state, &schema, &sql).await {
-        Ok((_, result)) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], render_table(&result, &now_jst())).into_response(),
+        Ok((_, result)) => table_response(&result, &now_jst()),
         Err(error) => html_page(&format!("<p>ERROR: {}</p>", escape_html(&error.1))),
     }
 }
@@ -134,5 +141,15 @@ mod tests {
         assert!(!html.contains("<script>"));
         let empty = render_table(&QueryResult::default(), "t");
         assert!(empty.contains("データがありません"));
+    }
+
+    #[tokio::test]
+    async fn truncated_table_returns_only_an_error_inside_the_excel_table() {
+        let result = QueryResult { columns: vec!["ID".into()], rows: vec![vec![Some("partial data".into())]], truncated: true };
+        let response = table_response(&result, "now");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("<table id='swqTable'><tbody><tr><td>ERROR:"));
+        assert!(!html.contains("partial data"));
     }
 }

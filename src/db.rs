@@ -9,37 +9,39 @@ use std::{collections::HashMap, env, sync::{Arc, Mutex}, time::{Duration, Instan
 
 /// 接続先 DB。名前は移行元の appsettings.json の接続文字列名に合わせる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-pub enum DbTarget { Spirytus, SpirytusDeve, SpirytusPat, General, Pcdt }
+pub enum DbTarget { Spirytus, SpirytusDeve, SpirytusPat, General, Pcdt, Swq }
 
 impl DbTarget {
-    pub const ALL: [DbTarget; 5] = [DbTarget::Spirytus, DbTarget::SpirytusDeve, DbTarget::SpirytusPat, DbTarget::General, DbTarget::Pcdt];
+    pub const ALL: [DbTarget; 6] = [DbTarget::Spirytus, DbTarget::SpirytusDeve, DbTarget::SpirytusPat, DbTarget::General, DbTarget::Pcdt, DbTarget::Swq];
 
-    /// `/api/general` の `schema` パラメーター。移行元と同じく不明な値は本番 Spirytus とする。
-    pub fn from_schema(schema: &str) -> DbTarget {
-        match schema.trim().to_ascii_lowercase().as_str() {
+    /// 未知の名前を本番に振り分けず、呼び出し元でエラーにする。
+    pub fn from_schema(schema: &str) -> Option<DbTarget> {
+        Some(match schema.trim().to_ascii_lowercase().as_str() {
             "general" => DbTarget::General,
             "pcdt" => DbTarget::Pcdt,
-            "spirytus_deve" => DbTarget::SpirytusDeve,
-            "spirytus_pat" => DbTarget::SpirytusPat,
-            _ => DbTarget::Spirytus,
-        }
+            "swq" => DbTarget::Swq,
+            "spirytus_deve" | "trn01d" => DbTarget::SpirytusDeve,
+            "spirytus_pat" | "trn01t" => DbTarget::SpirytusPat,
+            "spirytus" | "trn01" => DbTarget::Spirytus,
+            _ => return None,
+        })
     }
     /// 照会画面の `target` パラメーター。照会 SQL は Oracle 用のため Spirytus 系のみ受け付ける。
     pub fn from_oracle_param(value: Option<&str>) -> Option<DbTarget> {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("spirytus") => Some(DbTarget::Spirytus),
-            Some("spirytus_deve") => Some(DbTarget::SpirytusDeve),
-            Some("spirytus_pat") => Some(DbTarget::SpirytusPat),
+            None | Some("") | Some("spirytus") | Some("trn01") => Some(DbTarget::Spirytus),
+            Some("spirytus_deve") | Some("trn01d") => Some(DbTarget::SpirytusDeve),
+            Some("spirytus_pat") | Some("trn01t") => Some(DbTarget::SpirytusPat),
             _ => None,
         }
     }
     pub fn from_key(key: &str) -> Option<DbTarget> { DbTarget::ALL.into_iter().find(|t| t.key().eq_ignore_ascii_case(key)) }
     pub fn key(self) -> &'static str {
-        match self { DbTarget::Spirytus => "Spirytus", DbTarget::SpirytusDeve => "SpirytusDeve", DbTarget::SpirytusPat => "SpirytusPat", DbTarget::General => "General", DbTarget::Pcdt => "Pcdt" }
+        match self { DbTarget::Spirytus => "Spirytus", DbTarget::SpirytusDeve => "SpirytusDeve", DbTarget::SpirytusPat => "SpirytusPat", DbTarget::General => "General", DbTarget::Pcdt => "Pcdt", DbTarget::Swq => "Swq" }
     }
     pub fn is_oracle(self) -> bool { matches!(self, DbTarget::Spirytus | DbTarget::SpirytusDeve | DbTarget::SpirytusPat) }
     fn env_prefix(self) -> &'static str {
-        match self { DbTarget::Spirytus => "SPIRYTUS", DbTarget::SpirytusDeve => "SPIRYTUS_DEVE", DbTarget::SpirytusPat => "SPIRYTUS_PAT", DbTarget::General => "GENERAL", DbTarget::Pcdt => "PCDT" }
+        match self { DbTarget::Spirytus => "SPIRYTUS", DbTarget::SpirytusDeve => "SPIRYTUS_DEVE", DbTarget::SpirytusPat => "SPIRYTUS_PAT", DbTarget::General => "GENERAL", DbTarget::Pcdt => "PCDT", DbTarget::Swq => "SWQ" }
     }
 }
 
@@ -53,13 +55,14 @@ impl QueryResult {
 }
 
 #[derive(Debug)]
-pub enum DbError { NotConfigured(DbTarget), Timeout(DbTarget), Driver(String) }
+pub enum DbError { NotConfigured(DbTarget), Timeout(DbTarget), Limit(usize), Driver(String) }
 
 impl std::fmt::Display for DbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DbError::NotConfigured(t) => write!(f, "接続先 {} が設定されていません（.env を確認してください）", t.key()),
             DbError::Timeout(t) => write!(f, "接続先 {} の処理がタイムアウトしました", t.key()),
+            DbError::Limit(max) => write!(f, "検索結果が上限 {max} 件を超えました。検索条件を絞ってください。"),
             DbError::Driver(message) => f.write_str(message),
         }
     }
@@ -77,6 +80,7 @@ pub struct Databases {
     mysql: HashMap<DbTarget, MySqlPool>,
     infos: Vec<DbInfo>,
     pub timeout: Duration,
+    query_max_rows: usize,
 }
 
 fn env_value(name: &str) -> Option<String> { env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) }
@@ -108,12 +112,13 @@ impl Databases {
                 }
             }
         }
-        Ok(Databases { oracle, mysql, infos, timeout })
+        let query_max_rows = usize::try_from(crate::access_log::config_value("QUERY_MAX_ROWS", 100_000, false).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok(Databases { oracle, mysql, infos, timeout, query_max_rows })
     }
 
     #[cfg(test)]
     pub fn empty() -> Databases {
-        Databases { oracle: HashMap::new(), mysql: HashMap::new(), infos: Vec::new(), timeout: Duration::from_secs(1) }
+        Databases { oracle: HashMap::new(), mysql: HashMap::new(), infos: Vec::new(), timeout: Duration::from_secs(1), query_max_rows: 100_000 }
     }
 
     pub fn infos(&self) -> &[DbInfo] { &self.infos }
@@ -123,15 +128,18 @@ impl Databases {
     /// 実行は所有データのみを持つ `'static` な Future で行う（ハンドラーの Send 判定を安定させるため）。
     pub fn query(&self, target: DbTarget, sql: &str, params: &[String], max_rows: Option<usize>) -> BoxFuture<Result<QueryResult, DbError>> {
         let (sql, params, timeout) = (sql.to_owned(), params.to_vec(), self.timeout);
+        let fail_on_limit = max_rows.is_none();
+        let limit = max_rows.unwrap_or(self.query_max_rows);
         let oracle = self.oracle.get(&target).cloned();
         let mysql = self.mysql.get(&target).cloned();
         Box::pin(async move {
             let started = Instant::now();
             let result = if target.is_oracle() {
-                match oracle { Some(config) => query_oracle(config, target, sql.clone(), params, max_rows, timeout).await, None => Err(DbError::NotConfigured(target)) }
+                match oracle { Some(config) => query_oracle(config, target, sql.clone(), params, Some(limit), timeout).await, None => Err(DbError::NotConfigured(target)) }
             } else {
-                match mysql { Some(pool) => query_mysql(pool, target, sql.clone(), params, max_rows, timeout).await, None => Err(DbError::NotConfigured(target)) }
+                match mysql { Some(pool) => query_mysql(pool, target, sql.clone(), params, Some(limit), timeout).await, None => Err(DbError::NotConfigured(target)) }
             };
+            let result = match result { Ok(r) if fail_on_limit && r.truncated => Err(DbError::Limit(limit)), other => other };
             match &result {
                 Ok(r) => tracing::info!(target: "rust_spirytus_webquery::sql", db = target.key(), rows = r.rows.len(), elapsed_ms = started.elapsed().as_millis(), sql = %compact_sql(&sql), "SQL 実行"),
                 Err(e) => tracing::error!(target: "rust_spirytus_webquery::sql", db = target.key(), elapsed_ms = started.elapsed().as_millis(), sql = %compact_sql(&sql), error = %e, "SQL 実行に失敗しました"),
@@ -153,15 +161,17 @@ impl Databases {
 pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
 
 async fn query_mysql(pool: MySqlPool, target: DbTarget, sql: String, params: Vec<String>, max_rows: Option<usize>, timeout: Duration) -> Result<QueryResult, DbError> {
-    // タイムアウトで応答を返した後もロールバックまで完了させるため、別タスクで実行する。
+    // 呼び出し元がキャンセルされても、このタスクがタイムアウト後に接続を破棄する。
     let work = tokio::spawn(async move {
-        let mut conn = pool.acquire().await.map_err(driver_error)?;
-        run_mysql(&mut conn, &sql, &params, max_rows).await
+        let started = Instant::now();
+        let mut conn = tokio::time::timeout(timeout, pool.acquire()).await.map_err(|_| DbError::Timeout(target))?.map_err(driver_error)?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining, run_mysql(&mut conn, &sql, &params, max_rows)).await {
+            Ok(result) => result,
+            Err(_) => { conn.close_on_drop(); Err(DbError::Timeout(target)) }
+        }
     });
-    match tokio::time::timeout(timeout, work).await {
-        Ok(joined) => joined.map_err(|e| DbError::Driver(e.to_string()))?,
-        Err(_) => Err(DbError::Timeout(target)),
-    }
+    work.await.map_err(|e| DbError::Driver(e.to_string()))?
 }
 
 async fn query_oracle(config: SharedOracle, target: DbTarget, sql: String, params: Vec<String>, max_rows: Option<usize>, timeout: Duration) -> Result<QueryResult, DbError> {
@@ -297,10 +307,13 @@ mod tests {
 
     #[test]
     fn schema_names_follow_original_mapping() {
-        assert_eq!(DbTarget::from_schema("GENERAL"), DbTarget::General);
-        assert_eq!(DbTarget::from_schema("pcdt"), DbTarget::Pcdt);
-        assert_eq!(DbTarget::from_schema("spirytus_pat"), DbTarget::SpirytusPat);
-        assert_eq!(DbTarget::from_schema("unknown"), DbTarget::Spirytus);
+        assert_eq!(DbTarget::from_schema("GENERAL"), Some(DbTarget::General));
+        assert_eq!(DbTarget::from_schema("pcdt"), Some(DbTarget::Pcdt));
+        assert_eq!(DbTarget::from_schema("spirytus_pat"), Some(DbTarget::SpirytusPat));
+        assert_eq!(DbTarget::from_schema("trn01d"), Some(DbTarget::SpirytusDeve));
+        assert_eq!(DbTarget::from_schema("trn01t"), Some(DbTarget::SpirytusPat));
+        assert_eq!(DbTarget::from_schema("swq"), Some(DbTarget::Swq));
+        assert_eq!(DbTarget::from_schema("unknown"), None);
         assert_eq!(DbTarget::from_oracle_param(None), Some(DbTarget::Spirytus));
         assert_eq!(DbTarget::from_oracle_param(Some("spirytus_deve")), Some(DbTarget::SpirytusDeve));
         assert_eq!(DbTarget::from_oracle_param(Some("general")), None);

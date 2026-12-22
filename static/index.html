@@ -41,7 +41,7 @@
 <section id="page-general" class="page" hidden>
   <div class="intro"><div><h1>General クエリ</h1><p>任意の SELECT 文を実行し、結果を表示します。</p></div></div>
   <section class="panel filter-panel"><form id="general-form" class="general-form">
-    <label>スキーマ<select name="schema"><option value="spirytus">Spirytus</option><option value="general">General</option><option value="pcdt">PCDT</option><option value="spirytus_deve">Spirytus (開発)</option><option value="spirytus_pat">Spirytus (PAT)</option></select></label>
+    <label>スキーマ<select name="schema"><option value="spirytus">Spirytus</option><option value="swq">SWQ</option><option value="general">General</option><option value="pcdt">PCDT</option><option value="spirytus_deve">Spirytus (開発)</option><option value="spirytus_pat">Spirytus (PAT)</option></select></label>
     <label class="wide">SQL<textarea name="sql" rows="4" placeholder="SELECT * FROM table_name WHERE ..." spellcheck="false"></textarea></label>
     <div class="actions"><button type="submit">実行</button><button type="button" id="general-csv" class="secondary" disabled>CSV ダウンロード</button></div>
   </form><p id="general-status" class="status-text" role="status"></p></section>
@@ -97,14 +97,14 @@
   <section class="panel filter-panel"><form id="timechart-form">
     <label>DB<select name="target" class="target-select"></select></label>
     <label>SB ID<select name="sbId"><option>2A0</option><option>3A0</option></select></label>
-    <label>ライン ID<input name="lineId"></label>
+    <label>ライン ID<input name="lineId" value="H1" required></label>
     <label>PD ID<input name="pdId" list="pd-options" required autocomplete="off"></label>
     <label>フロータイプ<select name="flowType"><option value="P">製品 (P)</option><option value="T">試作 (T)</option></select></label>
     <div class="actions"><button type="submit">表示</button><button type="reset" class="secondary">クリア</button></div>
   </form><datalist id="pd-options"></datalist><p id="timechart-status" class="status-text" role="status"></p></section>
   <section class="panel results" id="timechart-tabs" hidden>
-    <div class="tabs" role="tablist"><button type="button" class="tab active" data-tab="tc-pd">PD タイムチャート</button><button type="button" class="tab" data-tab="tc-lot">ロットステータス</button><button type="button" class="tab" data-tab="tc-workend">OP 作業終了履歴</button></div>
-    <div id="tc-pd" class="tab-panel"></div><div id="tc-lot" class="tab-panel" hidden></div><div id="tc-workend" class="tab-panel" hidden></div>
+    <div class="tabs" role="tablist"><button type="button" class="tab active" data-tab="tc-matrix">ロット進捗</button><button type="button" class="tab" data-tab="tc-pd">PD タイムチャート</button><button type="button" class="tab" data-tab="tc-lot">ロットステータス</button><button type="button" class="tab" data-tab="tc-workend">OP 作業終了履歴</button></div>
+    <div id="tc-matrix" class="tab-panel"></div><div id="tc-pd" class="tab-panel" hidden></div><div id="tc-lot" class="tab-panel" hidden></div><div id="tc-workend" class="tab-panel" hidden></div>
   </section>
 </section>
 
@@ -113,7 +113,8 @@
   <section class="panel filter-panel"><form id="map-form">
     <label>DB<select name="target" class="target-select"></select></label>
     <label>SB ID<input name="sbId" list="sb-options" value="2A0" required></label>
-    <label>ロット ID<input name="lotId" required></label>
+    <label>機種 ID<input name="pdId" required></label>
+    <label>ロット ID（任意）<input name="lotId"></label>
     <label>WF ID<input name="wfId" required></label>
     <div class="actions"><button type="submit">検索</button></div>
   </form><p id="map-status" class="status-text" role="status"></p></section>
@@ -139,7 +140,7 @@
     <label>WF ID<input name="wfId" required></label>
     <label>SB ID<input name="sbId" list="sb-options" value="2A0"></label>
     <label>ロット ID<input name="lotId"></label>
-    <label>スクリーンサイズ ID（任意）<input name="screenSizeId" placeholder="未指定時はチップ数から推定"></label>
+    <label>スクリーンサイズ ID（チップマップに必要）<input name="screenSizeId"></label>
     <div class="actions"><button type="submit">検索</button><button type="reset" class="secondary">クリア</button></div>
   </form><p id="ilm-status" class="status-text" role="status"></p></section>
   <section class="panel results" id="ilm-tabs" hidden>

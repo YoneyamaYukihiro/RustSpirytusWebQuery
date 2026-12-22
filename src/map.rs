@@ -1,7 +1,7 @@
 //! マップ系（移行元 MapApiController / MapService）。チップマップ、マップレイアウト、
 //! 外観検査中ロット、WP 一覧・イベント履歴、ILM 関連の時刻。
 
-use crate::{db::QueryResult, web::{dynamic_result, oracle_target, present, required_datetime, rows_as_objects, ApiError, ApiResult, Sql}, AppState};
+use crate::{db::{DbTarget, QueryResult}, web::{dynamic_result, oracle_target, present, required_datetime, rows_as_objects, ApiError, ApiResult, Sql}, AppState};
 use axum::{extract::{Query, State}, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -12,7 +12,7 @@ fn t(row: &[Option<String>], i: usize) -> String { QueryResult::text(row, i) }
 #[serde(rename_all = "camelCase")]
 pub struct MapParams {
     pub sb_id: Option<String>, pub lot_id: Option<String>, pub wf_id: Option<String>, pub screen_size_id: Option<String>,
-    pub wp_id: Option<String>, pub start_date: Option<String>, pub end_date: Option<String>, pub target: Option<String>,
+    pub pd_id: Option<String>, pub wp_id: Option<String>, pub start_date: Option<String>, pub end_date: Option<String>, pub target: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -23,14 +23,26 @@ pub struct ChipDto { sb_id: String, lot_id: String, wf_id: String, chip_id: Stri
 #[serde(rename_all = "camelCase")]
 pub struct MapLayoutRow { row_num: i64, start_column: i64, chip_count: i64 }
 
+/// Java 版と同様に SWQ の機種マスタからスクリーンサイズを取得する。
+pub async fn screen_size(State(state): State<AppState>, Query(p): Query<MapParams>) -> ApiResult<Json<serde_json::Value>> {
+    let pd = present(&p.pd_id).ok_or_else(|| ApiError::bad_request("pdId は必須です。"))?;
+    let mut sql = Sql::mysql("SELECT screen_size_id FROM spirytus.m_pd WHERE pd_id = ");
+    sql.bind(pd);
+    let result = state.db.query(DbTarget::Swq, &sql.text, &sql.params, None).await?;
+    let row = result.rows.last().ok_or_else(|| ApiError::not_found("機種のスクリーンサイズが見つかりません。"))?;
+    Ok(Json(serde_json::json!({"screenSizeId": t(row, 0)})))
+}
+
 /// GET /api/map/chip — チップステータス一覧。
 pub async fn chip(State(state): State<AppState>, Query(p): Query<MapParams>) -> ApiResult<Json<Vec<ChipDto>>> {
-    let (Some(sb_id), Some(lot_id), Some(wf_id)) = (present(&p.sb_id), present(&p.lot_id), present(&p.wf_id)) else {
-        return Err(ApiError::bad_request("sbId / lotId / wfId は必須です。"));
+    let (Some(sb_id), Some(wf_id)) = (present(&p.sb_id), present(&p.wf_id)) else {
+        return Err(ApiError::bad_request("sbId / wfId は必須です。"));
     };
     let target = oracle_target(&p.target)?;
     let mut sql = Sql::oracle("SELECT sb_id, lot_id, wf_id, chip_id, chip_status, scrap_item_id FROM spirytus.chip WHERE sb_id = ");
-    sql.bind(sb_id).push(" AND lot_id = ").bind(lot_id).push(" AND wf_id = ").bind(wf_id).push(" ORDER BY chip_id");
+    sql.bind(sb_id).push(" AND wf_id = ").bind(wf_id);
+    if let Some(lot_id) = present(&p.lot_id) { sql.push(" AND lot_id = ").bind(lot_id); }
+    sql.push(" ORDER BY chip_id");
     let result = state.db.query(target, &sql.text, &sql.params, None).await?;
     Ok(Json(result.rows.iter().map(|r| ChipDto { sb_id: t(r, 0), lot_id: t(r, 1), wf_id: t(r, 2), chip_id: t(r, 3), chip_status: t(r, 4), scrap_item_id: t(r, 5) }).collect()))
 }
@@ -41,8 +53,8 @@ fn int(row: &[Option<String>], i: usize) -> i64 { t(row, i).trim().parse::<f64>(
 /// GET /api/map/layout — m_map_info の行ごとの開始列とチップ数（reverse パラメーターは移行元と同じく未使用）。
 pub async fn layout(State(state): State<AppState>, Query(p): Query<MapParams>) -> ApiResult<Json<Vec<MapLayoutRow>>> {
     let screen = present(&p.screen_size_id).ok_or_else(|| ApiError::bad_request("screenSizeId は必須です。"))?;
-    let target = oracle_target(&p.target)?;
-    let mut sql = Sql::oracle("SELECT row_num, start_column, chip_count FROM spirytus.m_map_info WHERE map_kind = 0 AND screen_size_id = ");
+    let target = DbTarget::Swq;
+    let mut sql = Sql::mysql("SELECT row_num, start_column, chip_count FROM spirytus.m_map_info WHERE map_kind = 0 AND screen_size_id = ");
     sql.bind(screen).push(" ORDER BY row_num");
     let result = state.db.query(target, &sql.text, &sql.params, None).await?;
     Ok(Json(result.rows.iter().map(|r| MapLayoutRow { row_num: int(r, 0), start_column: int(r, 1), chip_count: int(r, 2) }).collect()))
@@ -64,8 +76,8 @@ WHERE a.sb_id = '2A0' AND a.flow_class IN ('PR','ES') AND a.cf_flag = 0 AND b.cu
 
 /// GET /api/map/wp — WP 一覧（m_wp 全列）。
 pub async fn wp_list(State(state): State<AppState>, Query(p): Query<MapParams>) -> ApiResult<Json<Value>> {
-    let target = oracle_target(&p.target)?;
-    let result = state.db.query(target, "SELECT * FROM spirytus.m_wp ORDER BY sb_id, wp_id", &[], None).await?;
+    let _ = p;
+    let result = state.db.query(DbTarget::Swq, "SELECT * FROM spirytus.m_wp ORDER BY sb_id, wp_id", &[], None).await?;
     Ok(Json(dynamic_result(&result)))
 }
 
